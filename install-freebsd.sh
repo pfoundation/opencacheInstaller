@@ -109,6 +109,8 @@ usage() {
   --skip-hostname        Do not set the hostname from nodeConfig.serverName
   --skip-ipmi            Do not load ipmi(4) or add it to kld_list (BMC
                          hardware sensors; bare metal only)
+  --skip-ossl            Do not load ossl(4) or add it to kld_list (kTLS
+                         crypto driver); for this run only
   --skip-nginx-build     Fail instead of building nginx when it is missing
   --no-deploy            Lay everything down but do not start services
   --force-env            Overwrite .env values that are already populated
@@ -196,6 +198,7 @@ SKIP_NTP=0
 SKIP_LOCAL_RESOLVER=0
 SKIP_HOSTNAME=0
 SKIP_IPMI=0
+SKIP_OSSL=0
 SKIP_BIRD_RESTART=0
 SKIP_NGINX_BUILD=0
 NO_DEPLOY=0
@@ -1067,6 +1070,7 @@ while [ $# -gt 0 ]; do
         --skip-local-resolver) SKIP_LOCAL_RESOLVER=1; shift ;;
         --skip-hostname)     SKIP_HOSTNAME=1; shift ;;
         --skip-ipmi)         SKIP_IPMI=1; shift ;;
+        --skip-ossl)         SKIP_OSSL=1; shift ;;
         --skip-nginx-build)  SKIP_NGINX_BUILD=1; shift ;;
         --no-deploy)         NO_DEPLOY=1; shift ;;
         --force-env)         FORCE_ENV=1; shift ;;
@@ -1230,14 +1234,17 @@ installFirstOf() {
 # inventory can tell them from packages installed by hand.
 #
 # curl (releases API with headers — fetch(1) cannot send them), jq (manifest
-# JSON), git/cmake/pcre2/libmaxminddb (nginx build), gettext-runtime (envsubst
-# for bird.conf), bird2, ca_root_nss (TLS trust for fetch/curl/node),
+# JSON), git/pcre2/libmaxminddb (nginx build; no cmake since ngx_brotli
+# v1.0.0rc compiles the encoder in, pfoundation/opencache#328 — and the cmake
+# metaport has no FreeBSD:15:quarterly amd64 package, which failed the whole
+# list, pfoundation/opencache#453), gettext-runtime (envsubst for bird.conf),
+# bird2, ca_root_nss (TLS trust for fetch/curl/node),
 # ipmitool (prefix-monitor's BMC sensor reads, pfoundation/opencache#314) on
 # every PoP, VMs included: without /dev/ipmi0 it is simply never run, and
 # dmidecode (the inventory's DIMM slots and CPU sockets,
 # pfoundation/opencache#322). libmaxminddb also ships mmdblookup, which
 # scripts/geoip-update.sh uses to verify a downloaded database.
-INSTALL_PACKAGES="curl jq git cmake pcre2 libmaxminddb gettext-runtime bird2 ca_root_nss ipmitool dmidecode"
+INSTALL_PACKAGES="curl jq git pcre2 libmaxminddb gettext-runtime bird2 ca_root_nss ipmitool dmidecode"
 
 installPackages() {
     step "Packages"
@@ -1290,7 +1297,7 @@ installPackages() {
 # only the current build of each package, so a pin that is gone from the
 # branch needs a package mirror (pfoundation/opencache#345). Never `pkg lock`:
 # it would also block upgrades of every library node depends on, curl's and
-# cmake's among them.
+# git's among them.
 #
 # No restarts here: running processes keep the binary they started from, and
 # --upgrade restarts the watcher and prefix-monitor after the drain anyway.
@@ -3110,6 +3117,266 @@ configureIpmi() {
             || warn "could not unload ipmi(4) again (kldunload ipmi) — harmless, it is not added to kld_list"
         info "no BMC found ($ipDev did not appear) — ipmi(4) unloaded, hardware sensors are not reported"
     fi
+}
+
+# ── Kernel TLS crypto driver (ossl) ──────────────────────────────────────────
+# ossl(4)'s AES-GCM code path on this CPU, from the CPUID flags the kernel
+# printed at boot (/var/run/dmesg.boot, the last boot's lines; OC_DMESG_BOOT
+# for tests), under ossl_cpuid()'s rule (sys/crypto/openssl/ossl_x86.c):
+# AES-NI first, then AVX-512F/DQ/BW/VL + VAES + VPCLMULQDQ with OSXSAVE
+# (ossl_vaes_vpclmulqdq_capable(), on the XCR0-masked bits) = avx512, else
+# AVX + PCLMULQDQ + MOVBE = avx. Prints one line: avx512 | avx |
+# none <missing flags, comma-separated> | no-aesni | unknown (no readable
+# Features2 line). ossl's XCR0 checks themselves are not visible here.
+# Byte-identical in scripts/health-check.sh (test-guarded).
+osslAesGcmPath() {
+    ogDmesg="${OC_DMESG_BOOT:-/var/run/dmesg.boot}"
+    if [ ! -r "$ogDmesg" ]; then
+        echo unknown
+        return 0
+    fi
+    awk '
+        function has(line, flag) {
+            return index(line, "<" flag ",") || index(line, "," flag ",") \
+                || index(line, "," flag ">") || index(line, "<" flag ">")
+        }
+        function need(flags,    n, i, f, miss) {
+            n = split(flags, f, " ")
+            miss = ""
+            for (i = 1; i <= n; i++)
+                if (!has(f2, f[i]) && !has(s1, f[i]) && !has(s2, f[i]))
+                    miss = miss (miss == "" ? "" : ",") f[i]
+            return miss
+        }
+        /^  Features2=/ { f2 = $0; s1 = ""; s2 = "" }
+        /^  Structured Extended Features=/ { s1 = $0 }
+        /^  Structured Extended Features2=/ { s2 = $0 }
+        END {
+            if (f2 == "") { print "unknown"; exit }
+            if (!has(f2, "AESNI")) { print "no-aesni"; exit }
+            if (need("OSXSAVE AVX512F AVX512DQ AVX512BW AVX512VL VAES VPCLMULQDQ") == "") {
+                print "avx512"; exit
+            }
+            miss = need("AVX PCLMULQDQ MOVBE")
+            if (miss == "") { print "avx"; exit }
+            print "none " miss
+        }' "$ogDmesg" 2> /dev/null || echo unknown
+}
+
+# The ossl_load the loader applies: it reads /boot/loader.conf, then
+# /boot/loader.conf.local, and the LAST assignment wins (commented lines do
+# not count; the value is compared case-insensitively). Prints "YES <file>"
+# or "NO <file>" (the file holding that last assignment), nothing when
+# neither file sets it. A NO only keeps the LOADER from loading ossl: rc.d/kld
+# still loads whatever rc.conf's kld_list names. OC_OSSL_LOADER_CONFS for
+# tests. Byte-identical in scripts/health-check.sh (test-guarded).
+osslLoaderSetting() {
+    olLast=""
+    for olF in ${OC_OSSL_LOADER_CONFS:-/boot/loader.conf /boot/loader.conf.local}; do
+        [ -f "$olF" ] || continue
+        olVal="$(awk '
+            /^[[:space:]]*ossl_load[[:space:]]*=/ {
+                v = $0
+                sub(/^[[:space:]]*ossl_load[[:space:]]*=[[:space:]]*"?/, "", v)
+                sub(/[^A-Za-z].*$/, "", v)
+                last = toupper(v)
+                seen = 1
+            }
+            END { if (seen) print (last == "" ? "-" : last) }' "$olF" 2> /dev/null)" || olVal=""
+        case "$olVal" in
+            YES | NO) olLast="$olVal $olF" ;;
+            ?*) olLast="" ;;
+        esac
+    done
+    if [ -n "$olLast" ]; then
+        echo "$olLast"
+    fi
+    return 0
+}
+
+# The installer's line for osslAesGcmPath (health-check.sh phrases its own).
+osslReportAesGcmPath() {
+    orPath="$(osslAesGcmPath)" || orPath=unknown
+    case "$orPath" in
+        avx512) info "ossl AES-GCM path: AVX-512 VAES" ;;
+        avx) info "ossl AES-GCM path: AVX" ;;
+        none\ *)
+            orMissing="${orPath#none }"
+            info "ossl AES-GCM path: none (missing: $orMissing; aesni keeps AES-GCM, ossl serves ChaCha20-Poly1305)" ;;
+        no-aesni) warn "CPU (or VM CPU model) has no AES-NI — AES-GCM kTLS runs in cryptosoft (plain C)" ;;
+        *) info "ossl AES-GCM path: unknown (no CPU feature lines in dmesg.boot)" ;;
+    esac
+}
+
+# ossl(4) gives software kTLS OpenSSL's AES-GCM and ChaCha20-Poly1305
+# assembly (pfoundation/opencache#415, #463). aesni(4) and ossl tie in
+# crypto_select_driver(), so each NEW session goes to the one holding fewer
+# sessions; an open session keeps its driver, which is why a load needs no
+# drain. Persisted through rc.conf's kld_list, the pattern ipmiPersist uses:
+# rc.d/kld loads it before netif, so before nginx's first session, aesni
+# still registers first, a failed load at boot only logs, it is undone with
+# `sysrc kld_list-=" ossl"`, and it does not depend on --skip-loader-conf or
+# the managed loader.conf.local block.
+#
+# ossl_load in loader.conf(.local) is read as the loader applies it
+# (osslLoaderSetting: loader.conf.local after loader.conf, the last
+# uncommented assignment wins). YES is the boot path as is: kld_list is left
+# alone. NO is the persistent opt-out (--skip-ossl skips one run only):
+# nothing is loaded, and since rc.d/kld loads kld_list whatever the loader
+# says, our own `ossl` word is removed from kld_list (config only; any other
+# form, ossl.ko or a path, is someone else's: a warning names it). An ossl
+# attached at that point stays until the next reboot.
+#
+# Attachment is read from dev.ossl.0's OID name only (sysctl -N): a dev.*
+# VALUE read takes the newbus topology lock. A compiled-in ossl is told by
+# the missing ossl.ko on kern.module_path, never by kldstat, which takes
+# kld_sx. Never kldunload: crypto_unregister_all() sleeps until the driver's
+# last session closes while holding kld_sx and the topology lock, and every
+# later kldstat/kldload (this run's `kldload -n pf` included) would hang
+# behind it. Every failure only warns. OC_OSSL_LOADER_CONFS /
+# OC_KLD_MODULE_PATH / OC_DMESG_BOOT are for tests.
+
+# The kld_list word that loads ossl (ossl, ossl.ko or a path to ossl.ko),
+# nothing when none. An unset kld_list makes sysrc fail: empty.
+osslKldListEntry() {
+    okList="$(sysrc -n kld_list 2> /dev/null)" || okList=""
+    for okMod in $okList; do
+        case "$okMod" in
+            ossl | ossl.ko | */ossl.ko)
+                echo "$okMod"
+                return 0 ;;
+        esac
+    done
+    return 0
+}
+
+# ossl(4) loads at boot: ossl_load="YES" in loader.conf(.local) is honoured
+# as is, else ossl joins kld_list (once). Never called under ossl_load="NO".
+# $1: when it loads (default "at boot").
+osslPersist() {
+    opWhen="${1:-at boot}"
+    opSetting="$(osslLoaderSetting)" || opSetting=""
+    case "$opSetting" in
+        YES\ *)
+            info "ossl_load=\"YES\" in ${opSetting#YES } loads ossl(4) $opWhen — kld_list left alone"
+            return 0 ;;
+    esac
+    opEntry="$(osslKldListEntry)" || opEntry=""
+    if [ -n "$opEntry" ]; then
+        info "ossl already in kld_list (loads $opWhen)"
+        return 0
+    fi
+    if run sysrc -q kld_list+=" ossl" > /dev/null; then
+        ok "ossl added to kld_list in rc.conf (loads $opWhen)"
+    else
+        warn "could not add ossl to kld_list — ossl(4) will not load at the next boot and kTLS falls back to aesni/cryptosoft (sysrc kld_list+=\" ossl\")"
+    fi
+}
+
+# ossl_load="NO" in $1: nothing is loaded, and kld_list must not load it
+# either. Only the plain `ossl` word (what osslPersist adds) is removed.
+osslOptOut() {
+    ooFile="$1"
+    info "ossl_load=\"NO\" in $ooFile — ossl(4) opted out, not loaded (remove that line to opt back in)"
+    ooEntry="$(osslKldListEntry)" || ooEntry=""
+    if [ "$ooEntry" = "ossl" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            run sysrc -q kld_list-=" ossl"
+        elif sysrc -q kld_list-=" ossl" > /dev/null 2>&1; then
+            ok "ossl removed from kld_list (ossl_load=\"NO\" in $ooFile) — it no longer loads at boot"
+        else
+            warn "could not remove ossl from kld_list — it still loads at boot despite ossl_load=\"NO\" in $ooFile (sysrc kld_list-=\" ossl\")"
+        fi
+    elif [ -n "$ooEntry" ]; then
+        warn "ossl_load=\"NO\" in $ooFile, but kld_list still loads $ooEntry at boot — remove it: sysrc kld_list-=\" $ooEntry\""
+    fi
+    if sysctl -N dev.ossl.0.%desc > /dev/null 2>&1; then
+        info "ossl(4) stays attached until the next shutdown -r now — never kldunload it while nginx serves"
+    fi
+    return 0
+}
+
+# kern.module_path (OC_KLD_MODULE_PATH for tests); empty when unreadable.
+osslModulePath() {
+    if [ -n "${OC_KLD_MODULE_PATH:-}" ]; then
+        echo "$OC_KLD_MODULE_PATH"
+    else
+        sysctl -n kern.module_path 2> /dev/null || :
+    fi
+}
+
+# The first ;-separated kern.module_path directory holding ossl.ko; 1 if none.
+osslModuleFile() {
+    omPath="$(osslModulePath)" || omPath=""
+    omIfs="$IFS"
+    IFS=';'
+    for omDir in $omPath; do
+        if [ -n "$omDir" ] && [ -f "$omDir/ossl.ko" ]; then
+            IFS="$omIfs"
+            echo "$omDir/ossl.ko"
+            return 0
+        fi
+    done
+    IFS="$omIfs"
+    return 1
+}
+
+configureOssl() {
+    step "Kernel TLS crypto driver (ossl)"
+
+    if [ "$SKIP_OSSL" -eq 1 ]; then
+        info "skipped (--skip-ossl)"
+        return 0
+    fi
+
+    osSetting="$(osslLoaderSetting)" || osSetting=""
+    case "$osSetting" in
+        NO\ *)
+            osslOptOut "${osSetting#NO }"
+            return 0 ;;
+    esac
+
+    if sysctl -N dev.ossl.0.%desc > /dev/null 2>&1; then
+        ok "ossl(4) attached"
+        if osslModuleFile > /dev/null; then
+            osslPersist
+        else
+            info "ossl is attached and kern.module_path has no ossl.ko — compiled into the kernel; no kld_list entry needed"
+        fi
+        osslReportAesGcmPath
+        return 0
+    fi
+
+    if ! osslModuleFile > /dev/null; then
+        osPath="$(osslModulePath)" || osPath=""
+        warn "ossl.ko not found in ${osPath:-kern.module_path} — a custom or stripped kernel; kTLS stays on aesni/cryptosoft. Restore it from the running kernel's own release; the installer never installs kernel files."
+        return 0
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "    ${C_YELLOW}dry-run${C_RESET} kldload -n ossl; add ossl to kld_list (unless loader.conf sets ossl_load)" >&2
+        osslReportAesGcmPath
+        return 0
+    fi
+
+    if kldload -n ossl > /dev/null 2>&1; then
+        ok "ossl(4) loaded — new kTLS sessions now choose between aesni and ossl; open sessions keep their driver"
+        osslPersist
+        osslReportAesGcmPath
+        return 0
+    fi
+
+    # A kernel installed but not booted yet: the module on disk is the new
+    # kernel's and may not load into the running one, so it waits for the boot.
+    osKernel="$(freebsd-version -k 2> /dev/null)" || osKernel=""
+    osRunning="$(freebsd-version -r 2> /dev/null)" || osRunning=""
+    if [ -n "$osKernel" ] && [ -n "$osRunning" ] && [ "$osKernel" != "$osRunning" ]; then
+        warn "could not load ossl(4) (kldload -n ossl) — the installed kernel ($osKernel) is not the running one ($osRunning), and its module may not load into the running kernel; kTLS stays on aesni/cryptosoft until the reboot"
+        osslPersist "at the next boot"
+        return 0
+    fi
+    warn "could not load ossl(4) (kldload -n ossl) — kTLS stays on aesni/cryptosoft; nothing persisted"
+    return 0
 }
 
 # ── Time sync (NTP) ──────────────────────────────────────────────────────────
@@ -5071,6 +5338,18 @@ installServices() {
         run sysrc -q opencache_resolver_enable=NO > /dev/null
         warn "${OC_LOCAL_UNBOUND_BIN:-/usr/sbin/local-unbound} missing (world built WITHOUT_UNBOUND?) — local resolver not enabled; nginx keeps the public resolvers"
     fi
+    # Filtered resolver for dynamic origins (pfoundation/opencache#467): a
+    # second local-unbound on 127.0.0.1:5354 (env/unbound-dyn.conf) that never
+    # returns a loopback, private or own address. Dynamic-origin lookups go
+    # nowhere else (they fail closed without it), so it is enabled whatever
+    # --skip-local-resolver says; on a PoP without a dynamic origin it only
+    # idles.
+    if [ -x "${OC_LOCAL_UNBOUND_BIN:-/usr/sbin/local-unbound}" ] || [ "$DRY_RUN" -eq 1 ]; then
+        run sysrc -q opencache_dynresolver_enable=YES > /dev/null
+    else
+        run sysrc -q opencache_dynresolver_enable=NO > /dev/null
+        warn "${OC_LOCAL_UNBOUND_BIN:-/usr/sbin/local-unbound} missing — the dynamic-origin resolver is not enabled; dynamic origins fail closed on this PoP"
+    fi
     # The pkg's own bird rc script must stay OFF — opencache_bird replaces it
     # (it renders bird.conf from the KVS-driven env on every start).
     run sysrc -q bird_enable=NO > /dev/null
@@ -5117,6 +5396,23 @@ startLocalResolver() {
         svc start opencache_resolver
     else
         info "env/unbound.conf not written yet — the watcher starts opencache_resolver after its first cycle"
+    fi
+}
+
+# Start opencache_dynresolver the same way (pfoundation/opencache#467): when
+# enabled, not running and its config (env/unbound-dyn.conf) is written.
+startDynResolver() {
+    [ -n "$(rcEnabled opencache_dynresolver)" ] || return 0
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "    ${C_YELLOW}dry-run${C_RESET} service opencache_dynresolver start (when not running)" >&2
+        return 0
+    fi
+    if service opencache_dynresolver status > /dev/null 2>&1; then
+        info "dynamic-origin resolver already running — left alone"
+    elif [ -f "$INSTALL_DIR/env/unbound-dyn.conf" ]; then
+        svc start opencache_dynresolver
+    else
+        info "env/unbound-dyn.conf not written yet — the watcher starts opencache_dynresolver after its first cycle"
     fi
 }
 
@@ -5316,6 +5612,7 @@ deployServices() {
     # added them already); without a list it does nothing.
     svc start opencache_addresses
     startLocalResolver
+    startDynResolver
 
     if [ -f "$INSTALL_DIR/env/.env.bird" ]; then
         svc start opencache_bird
@@ -6171,6 +6468,7 @@ doUpgrade() {
     configureSysctl
     configureLoaderConf
     configureIpmi
+    configureOssl
     configureTimezone
     configureNtp
     scanCacheDisks
@@ -6185,9 +6483,11 @@ doUpgrade() {
     # live traffic (configureTimezone restarts only syslogd and cron, and only
     # when the clock moved; the nginx build only compiles and installs, the
     # tmpfs is mounted only when missing, ipmi(4) is at most loaded to probe
-    # for a BMC (and unloaded again without one), sshd reloads, pf is reloaded only
-    # when it runs (atomic, states kept) and never started here (#263), the GeoIP
-    # update HUPs nginx only when ending a fallback). The drain covers exactly
+    # for a BMC (and unloaded again without one), ossl(4) is loaded (a new
+    # crypto driver gets only NEW kTLS sessions; open ones keep theirs, #463),
+    # sshd reloads, pf is reloaded only when it runs (atomic, states kept) and
+    # never started here (#263), the GeoIP update HUPs nginx only when ending
+    # a fallback). The drain covers exactly
     # the restarts below — and a failed fetch or build above never drains.
     # The old watcher stops first, also when no drain follows (#280).
     stopWatcherForUpgrade
@@ -6251,6 +6551,7 @@ doUpgrade() {
         svc restart opencache_nginx_exporter
         svc restart opencache_birdwatcher
         startLocalResolver
+        startDynResolver
 
         # BIRD is NOT restarted while it runs the installed bird2: that would
         # drop the BGP session and withdraw this PoP's routes for nothing (the
@@ -6404,6 +6705,7 @@ main() {
     configureSysctl
     configureLoaderConf
     configureIpmi
+    configureOssl
     configureTimezone
     configureNtp
     scanCacheDisks
